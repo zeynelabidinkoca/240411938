@@ -1,124 +1,80 @@
-"""Train and compare churn classifiers using the project's PostgreSQL tables."""
-from getpass import getpass
 
-import numpy as np
-import pandas as pd
-import psycopg
-from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
-from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
-from threadpoolctl import threadpool_limits
+# PostgreSQL ile Müşteri Kaybı Tahmini
 
+## Projenin Amacı
 
-BASE_NUM = ["tenure", "monthly_charges"]
-BASE_CAT = ["contract", "internet_service", "payment_method"]
-BILLING = ["total_charges", "log_tenure", "log_total_charges"]
-SERVICES = [
-    "phone_service", "multiple_lines", "online_security", "online_backup",
-    "device_protection", "tech_support", "streaming_tv", "streaming_movies",
-    "paperless_billing",
-]
-BASELINE = "Original logistic regression"
+Bu proje, telekomünikasyon müşterilerinin aboneliklerini sonlandırma olasılığını makine öğrenmesi yöntemleriyle tahmin etmektedir.
 
+## Kullanılan Teknolojiler
 
-def prepare(customers):
-    # Keep the original study population, even when the extra fields are missing.
-    data = customers.dropna(subset=BASE_NUM + BASE_CAT + ["churn"]).copy()
-    data["total_charges"] = pd.to_numeric(data["total_charges"], errors="coerce")
-    data["log_tenure"] = np.log1p(data["tenure"].clip(lower=0))
-    data["log_total_charges"] = np.log1p(data["total_charges"].clip(lower=0))
-    data[SERVICES] = data[SERVICES].fillna("Unknown")
-    return data
+- Python
+- PostgreSQL 18
+- Pandas
+- NumPy
+- Scikit-learn
+- Psycopg
 
+## Veri Seti
 
-def build_model(numeric, categorical, classifier):
-    transforms = ColumnTransformer([
-        ("numbers", make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), numeric),
-        ("categories", OneHotEncoder(handle_unknown="ignore", sparse_output=False), categorical),
-    ])
-    return make_pipeline(transforms, classifier)
+- Veri kaynağı: Telco Customer Churn
+- Toplam müşteri sayısı: 7043
+- Eğitim verisi: %80
+- Test verisi: %20
+- Test müşteri sayısı: 1409
+- Veritabanı: churn_project
 
+## Model Geliştirme
 
-def compare(customers):
-    data = prepare(customers)
-    train, test = train_test_split(
-        data, test_size=0.20, random_state=42, stratify=data["churn"],
-    )
-    numeric = BASE_NUM + BILLING
-    categorical = BASE_CAT + SERVICES
-    candidates = {
-        BASELINE: build_model(BASE_NUM, BASE_CAT, LogisticRegression(max_iter=1000)),
-        "Expanded logistic regression": build_model(numeric, categorical, LogisticRegression(max_iter=1000)),
-        "Gradient boosting": build_model(numeric, categorical, HistGradientBoostingClassifier(
-            max_leaf_nodes=9, max_iter=150, learning_rate=0.05,
-            min_samples_leaf=35, l2_regularization=2, early_stopping=False, random_state=42,
-        )),
-    }
-    columns = numeric + categorical
-    X, y = train[columns], train["churn"]
-    folds = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    validation = {}
-    for name, model in candidates.items():
-        scores = cross_val_score(model, X, y, cv=folds, scoring="accuracy")
-        validation[name] = scores.mean()
-        print(f"Training CV accuracy | {name}: {scores.mean():.2%}")
+Orijinal lojistik regresyon modeli, genişletilmiş lojistik regresyon ve HistGradientBoosting modelleri karşılaştırılmıştır.
 
-    winner = max(validation, key=validation.get)
-    predictions = {}
-    # Only the original model and the preselected winner see the common test set.
-    for name in dict.fromkeys([BASELINE, winner]):
-        model = candidates[name].fit(X, y)
-        predicted = model.predict(test[columns])
-        predictions[name] = predicted
-        print(f"\n{name} | Test accuracy: {accuracy_score(test['churn'], predicted):.2%}")
-        print(classification_report(test["churn"], predicted, digits=3, zero_division=0))
-        print("Confusion matrix (rows=actual, columns=predicted, order: No, Yes)")
-        print(confusion_matrix(test["churn"], predicted, labels=["No", "Yes"]))
-    print(f"Selected by training CV: {winner}")
-    return test, predictions[winner]
+Model seçiminde çapraz doğrulama (Cross Validation) yöntemi kullanılmıştır.
 
+Seçilen model: Expanded Logistic Regression.
 
-def main():
-    password = getpass("PostgreSQL password: ")
-    with psycopg.connect(host="localhost", port=5432, dbname="churn_project",
-                         user="postgres", password=password) as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT customer_id, tenure, monthly_charges::double precision,
-                       contract, internet_service, payment_method, total_charges,
-                       phone_service, multiple_lines, online_security, online_backup,
-                       device_protection, tech_support, streaming_tv, streaming_movies,
-                       paperless_billing, churn
-                FROM public.customers ORDER BY customer_id
-            """)
-            customers = pd.DataFrame(cur.fetchall(), columns=[c.name for c in cur.description])
+## Model Performansı
 
-        with threadpool_limits(limits=1):
-            test, predictions = compare(customers)
+| Metrik | Eski Model | Yeni Model |
+|---|---:|---:|
+| Accuracy | %79.06 | %79.99 |
+| Precision (Yes) | %63.3 | %66.0 |
+| Recall (Yes) | %50.3 | %50.8 |
+| F1 Score (Yes) | %56.0 | %57.4 |
 
-        with conn.cursor() as cur:
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS public.predictions (
-                    customer_id text PRIMARY KEY REFERENCES public.customers(customer_id),
-                    actual_churn text NOT NULL,
-                    predicted_churn text NOT NULL
-                )
-            """)
-            cur.executemany("""
-                INSERT INTO public.predictions (customer_id, actual_churn, predicted_churn)
-                VALUES (%s, %s, %s)
-                ON CONFLICT (customer_id) DO UPDATE SET
-                    actual_churn = EXCLUDED.actual_churn,
-                    predicted_churn = EXCLUDED.predicted_churn
-            """, [(cid, actual, str(pred)) for cid, actual, pred in
-                  zip(test["customer_id"], test["churn"], predictions)])
-    print(f"Saved {len(test)} predictions to PostgreSQL.")
+## Confusion Matrix
 
+| Gerçek / Tahmin | No | Yes |
+|---|---:|---:|
+| No | 937 | 98 |
+| Yes | 184 | 190 |
 
-if __name__ == "__main__":
-    main()
+## Kurulum ve Çalıştırma
+
+PostgreSQL üzerinde churn_project veritabanı oluşturulmalı ve müşteri verileri public.customers tablosuna aktarılmalıdır.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python train_churn.py
+```
+
+## SQL Sorgusu
+
+```sql
+SELECT customer_id, actual_churn, predicted_churn
+FROM public.predictions
+ORDER BY customer_id
+LIMIT 10;
+```
+
+## Sonuç
+
+Geliştirilen model yaklaşık %80 doğruluk oranına ulaşmıştır. Test edilen 1409 müşterinin tahmin sonuçları PostgreSQL veritabanına başarıyla kaydedilmiştir.
+
+Modelin müşteri kaybını tespit etme performansı geliştirilmiş olmakla birlikte, Recall değerinin daha fazla iyileştirilmesi mümkündür.
+
+## Öğrenci Bilgileri
+
+- Ad Soyad: Zeynelabidin Koca
+- Öğrenci Numarası: 240411938
+- Ders: Veritabanı Yönetim Sistemleri
